@@ -1,4 +1,4 @@
-// frontend2/src/services/auth.service.ts
+// frontend/src/services/auth.service.ts
 import { authApi, apiClient } from '../api/auth.api';
 import type {
   User,
@@ -19,6 +19,23 @@ import type {
 const ACCESS_TOKEN_KEY = 'accessToken';
 const REFRESH_TOKEN_KEY = 'refreshToken';
 const USER_KEY = 'authUser';
+
+// ============================================
+// TYPE UTILITAIRE — réponse enveloppée ou directe
+// ============================================
+/**
+ * L'API peut renvoyer soit directement un `User`, soit un
+ * objet `{ user: User; etablissement: unknown }`.
+ * Ce type utilitaire normalise l'accès côté client.
+ */
+type MaybeWrappedUser = User | { user: User; etablissement?: unknown };
+
+function extractUser(payload: MaybeWrappedUser): User {
+  if (payload && typeof payload === 'object' && 'user' in payload) {
+    return (payload as { user: User }).user;
+  }
+  return payload as User;
+}
 
 // ============================================
 // SERVICE AUTH
@@ -134,16 +151,20 @@ class AuthService {
     const res = await authApi.updateProfile(payload);
     if (!res.data) throw new Error(res.message ?? 'Échec de la mise à jour');
 
-    this.setCachedUser(res.data);
-    return res.data;
+    // ✅ Normalisation : accepte `User` direct ou `{ user, etablissement }`
+    const user = extractUser(res.data as MaybeWrappedUser);
+    this.setCachedUser(user);
+    return user;
   }
 
   async fetchMe(): Promise<User> {
     const res = await authApi.me();
     if (!res.data) throw new Error(res.message ?? 'Utilisateur introuvable');
 
-    this.setCachedUser(res.data);
-    return res.data;
+    // ✅ Normalisation : accepte `User` direct ou `{ user, etablissement }`
+    const user = extractUser(res.data as MaybeWrappedUser);
+    this.setCachedUser(user);
+    return user;
   }
 
   async refresh(): Promise<Tokens> {

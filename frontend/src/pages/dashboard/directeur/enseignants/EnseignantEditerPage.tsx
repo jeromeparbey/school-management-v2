@@ -38,7 +38,7 @@ const EnseignantEditerPage: React.FC = () => {
   const { data: enseignantData, isLoading } = useEnseignant(id);
   const updateMutation = useUpdateEnseignant();
 
-  const enseignant = enseignantData?.data;
+  const enseignant = enseignantData;
 
   const [form, setForm] = useState<UpdateEnseignantPayload>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
