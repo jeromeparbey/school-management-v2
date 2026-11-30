@@ -1,21 +1,34 @@
-FROM node:18-alpine
-
+# ============================================================
+# Backend School Management — Node.js 20
+# ============================================================
+FROM node:20-alpine AS builder
 WORKDIR /app
 
-# Copier les fichiers de package
 COPY package*.json ./
+COPY prisma ./prisma/
+RUN npm ci
 
-# Installer les dépendances
-RUN npm install
-
-# Copier le code source
 COPY . .
-
-# Générer le client Prisma
 RUN npx prisma generate
+RUN npm run build
 
-# Exposer le port
+# ============================================================
+# Image runtime
+# ============================================================
+FROM node:20-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY package*.json ./
+COPY prisma ./prisma/
+RUN npm ci --omit=dev && npx prisma generate
+
+COPY --from=builder /app/dist ./dist
+
+# Dossiers uploads/bulletins/recus (créés par server.ts mais on s'assure)
+RUN mkdir -p /app/uploads /app/bulletins /app/recus
+
 EXPOSE 5001
 
-# Démarrer en développement
-CMD ["npm", "run", "dev"]
+# Le serveur écoute sur PORT (5001 par défaut via env)
+CMD ["node", "dist/server.js"]

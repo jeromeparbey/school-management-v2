@@ -1,0 +1,283 @@
+# =============================================================================
+# Déploiement School Management — Production
+# =============================================================================
+# Architecture :
+#   Push sur main → GitHub Actions → SSH serveur → git pull → docker compose up
+#
+# Secrets GitHub requis (Settings → Secrets and variables → Actions) :
+#   SSH_HOST           IP du serveur (ex: 46.202.153.86)
+#   SSH_USER           Utilisateur SSH (ex: deploy ou root)
+#   SSH_PRIVATE_KEY    Clé privée SSH de déploiement (BEGIN...END inclus)
+#   SSH_PORT           (optionnel, défaut 22)
+#
+# Variables GitHub optionnelles :
+#   APP_URL            URL publique (ex: http://46.202.153.86)
+#   VITE_API_URL       URL API pour le build frontend
+# =============================================================================
+
+name: Deploy School Management
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Ignorer les tests (déconseillé)"
+        required: false
+        default: false
+        type: boolean
+      run_migrations:
+        description: "Exécuter les migrations Prisma après déploiement"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  SSH_HOST: ${{ secrets.SSH_HOST }}
+  SSH_USER: ${{ secrets.SSH_USER }}
+  SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+  TARGET_DIR: /opt/school-management
+  COMPOSE_FILE: docker-compose.prod.yml
+  COMPOSE_PROJECT: school-management
+  APP_URL: ${{ vars.APP_URL || 'http://46.202.153.86' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # GATE 1 — Tests backend et frontend (bloquant)
+  # ---------------------------------------------------------------------------
+  tests:
+    name: Tests (gate)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.skip_tests != 'true' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Backend — install
+        working-directory: backend
+        run: npm ci
+
+      - name: Backend — Prisma generate
+        working-directory: backend
+        run: npx prisma generate
+
+      - name: Backend — lint (si présent)
+        working-directory: backend
+        continue-on-error: true
+        run: npm run lint --if-present
+
+      - name: Backend — build
+        working-directory: backend
+        run: npm run build --if-present
+
+      - name: Backend — tests (si présents)
+        working-directory: backend
+        continue-on-error: false
+        run: npm test --if-present -- --passWithNoTests
+
+      - name: Frontend — install
+        working-directory: frontend
+        run: npm ci
+
+      - name: Frontend — lint (si présent)
+        working-directory: frontend
+        continue-on-error: true
+        run: npm run lint --if-present
+
+      - name: Frontend — build
+        working-directory: frontend
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'http://46.202.153.86/api' }}
+        run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # GATE 2 — Vérifier les secrets avant de déployer
+  # ---------------------------------------------------------------------------
+  verify-secrets:
+    name: Verify secrets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Vérifier SSH_HOST / SSH_USER / SSH_PRIVATE_KEY
+        run: |
+          missing=""
+          [ -z "${{ secrets.SSH_HOST }}" ]        && missing="$missing SSH_HOST"
+          [ -z "${{ secrets.SSH_USER }}" ]        && missing="$missing SSH_USER"
+          [ -z "${{ secrets.SSH_PRIVATE_KEY }}" ] && missing="$missing SSH_PRIVATE_KEY"
+          if [ -n "$missing" ]; then
+            echo "❌ Secrets manquants :$missing"
+            echo "   → Ajoute-les dans Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+          echo "✅ Tous les secrets SSH sont présents."
+
+  # ---------------------------------------------------------------------------
+  # DEPLOY — Pull + rebuild + restart
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy → ${{ env.APP_URL }}
+    runs-on: ubuntu-latest
+    needs: [tests, verify-secrets]
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH (git pull + docker compose up)
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.SSH_HOST }}
+          username: ${{ env.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ env.SSH_PORT }}
+          command_timeout: 20m
+          script: |
+            set -euo pipefail
+
+            TARGET="${{ env.TARGET_DIR }}"
+            COMPOSE="${{ env.COMPOSE_FILE }}"
+            PROJECT="${{ env.COMPOSE_PROJECT }}"
+
+            echo "=== Cible : $TARGET ==="
+
+            # 1. Se placer dans le dossier et vérifier qu'il existe
+            if [ ! -d "$TARGET" ]; then
+              echo "❌ Dossier $TARGET introuvable sur le serveur."
+              echo "   → clone le repo une première fois :"
+              echo "     git clone <ton-repo> $TARGET"
+              exit 1
+            fi
+            cd "$TARGET"
+
+            # 2. Vérifier .env.production
+            if [ ! -f ".env.production" ]; then
+              echo "❌ .env.production manquant dans $TARGET."
+              echo "   → crée-le sur le serveur (voir doc)."
+              exit 1
+            fi
+
+            # 3. Sauvegarder la version actuelle (rollback rapide)
+            echo "=== Sauvegarde version actuelle ==="
+            CURRENT_COMMIT=$(git rev-parse HEAD || echo "none")
+            echo "Commit actuel : $CURRENT_COMMIT"
+            echo "$CURRENT_COMMIT" > .last-good-commit
+
+            # 4. Pull dernière version
+            echo "=== Pull origin/main ==="
+            git fetch origin main
+            git reset --hard origin/main
+            NEW_COMMIT=$(git rev-parse HEAD)
+            echo "Nouveau commit : $NEW_COMMIT"
+
+            # 5. Rebuild et restart
+            echo "=== docker compose up -d --build ==="
+            docker compose -f "$COMPOSE" -p "$PROJECT" up -d --build
+
+            # 6. Attendre que les services soient healthy (max 90s)
+            echo "=== Attente healthcheck ==="
+            for i in $(seq 1 30); do
+              if docker compose -f "$COMPOSE" -p "$PROJECT" ps --format json \
+                   | grep -q '"Health":"healthy"'; then
+                echo "Services healthy après ${i}x3s."
+                break
+              fi
+              sleep 3
+            done
+
+            # 7. État final
+            echo "=== État des conteneurs ==="
+            docker compose -f "$COMPOSE" -p "$PROJECT" ps
+
+            # 8. Nettoyage images dangling
+            echo "=== Nettoyage ==="
+            docker image prune -f
+
+            echo "✅ Deploy terminé — commit $NEW_COMMIT"
+
+  # ---------------------------------------------------------------------------
+  # MIGRATIONS — Prisma migrate deploy (optionnel mais recommandé)
+  # ---------------------------------------------------------------------------
+  migrate:
+    name: Prisma migrations
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.run_migrations != 'false' }}
+    steps:
+      - name: Run prisma migrate deploy
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.SSH_HOST }}
+          username: ${{ env.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ env.SSH_PORT }}
+          command_timeout: 10m
+          script: |
+            set -euo pipefail
+            cd "${{ env.TARGET_DIR }}"
+            echo "=== Prisma migrate deploy ==="
+            docker compose -f "${{ env.COMPOSE_FILE }}" -p "${{ env.COMPOSE_PROJECT }}" \
+              exec -T backend npx prisma migrate deploy
+            echo "✅ Migrations appliquées"
+
+  # ---------------------------------------------------------------------------
+  # HEALTH CHECK — Vérifier que l'app répond
+  # ---------------------------------------------------------------------------
+  health-check:
+    name: Health check
+    runs-on: ubuntu-latest
+    needs: [deploy, migrate]
+    steps:
+      - name: Attendre 10s (démarrage app)
+        run: sleep 10
+
+      - name: Vérifier le frontend (port 80)
+        run: |
+          URL="${{ env.APP_URL }}"
+          echo "Test GET $URL"
+          for i in $(seq 1 6); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL" || echo "000")
+            echo "  tentative $i : HTTP $code"
+            if [ "$code" = "200" ] || [ "$code" = "304" ]; then
+              echo "✅ Frontend OK"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "❌ Frontend ne répond pas correctement (dernier code: $code)"
+          exit 1
+
+      - name: Vérifier l'API (si route /api/health existe)
+        continue-on-error: true
+        run: |
+          URL="${{ env.APP_URL }}/api/health"
+          echo "Test GET $URL"
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL" || echo "000")
+          echo "  HTTP $code"
+          # Ne fait pas échouer le job si la route n'existe pas encore
+
+  # ---------------------------------------------------------------------------
+  # NOTIFICATION — Résumé final
+  # ---------------------------------------------------------------------------
+  summary:
+    name: Résumé
+    runs-on: ubuntu-latest
+    needs: [deploy, migrate, health-check]
+    if: always()
+    steps:
+      - name: Afficher le résumé
+        run: |
+          echo "### Résultat du déploiement" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **URL** : ${{ env.APP_URL }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit** : \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Deploy** : ${{ needs.deploy.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Migrations** : ${{ needs.migrate.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Health check** : ${{ needs.health-check.result }}" >> "$GITHUB_STEP_SUMMARY"
