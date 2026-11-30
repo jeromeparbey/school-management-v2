@@ -1,6 +1,10 @@
-// frontend2/src/api/auth.api.ts
 
-import axios, { type AxiosInstance } from 'axios';
+import axios, {
+  type AxiosError,
+  type AxiosInstance,
+  type InternalAxiosRequestConfig,
+} from 'axios';
+
 import {
   type AuthResponse,
   type ApiResponse,
@@ -20,48 +24,84 @@ import {
   type Tokens,
 } from '../types/auth.types';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? '/api/v1';
-
 // ============================================
-// CONSTANTES DE SESSION
+// CONFIGURATION API
 // ============================================
 
-/** Intervalle de refresh proactif : 8 min (avant expiration à 15 min) */
+const API_BASE_URL =
+  import.meta.env.VITE_API_URL?.trim() || '/api/v1';
+
 const PROACTIVE_REFRESH_INTERVAL_MS = 8 * 60 * 1000;
 
-/** Clé sessionStorage pour restaurer la route après login */
 export const REDIRECT_AFTER_LOGIN_KEY = 'redirectAfterLogin';
+
+// ============================================
+// TYPES INTERNES
+// ============================================
+
+interface RetryConfig extends InternalAxiosRequestConfig {
+  _retry?: boolean;
+}
+
+interface RefreshResponse {
+  tokens: Tokens;
+}
 
 // ============================================
 // INSTANCE AXIOS
 // ============================================
+
 export const apiClient: AxiosInstance = axios.create({
   baseURL: API_BASE_URL,
   withCredentials: true,
-  headers: { 'Content-Type': 'application/json' },
+  timeout: 20000,
+  headers: {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  },
 });
 
-// ─── Ajout automatique du Bearer token ───
+// ============================================
+// GESTION DU TOKEN
+// ============================================
+
+const getAccessToken = (): string | null =>
+  localStorage.getItem('accessToken');
+
+const getRefreshToken = (): string | null =>
+  localStorage.getItem('refreshToken');
+
+const saveTokens = (tokens: Tokens): void => {
+  localStorage.setItem('accessToken', tokens.accessToken);
+  localStorage.setItem('refreshToken', tokens.refreshToken);
+};
+
+const clearTokens = (): void => {
+  localStorage.removeItem('accessToken');
+  localStorage.removeItem('refreshToken');
+};
+
+// ============================================
+// INTERCEPTOR REQUEST
+// ============================================
+
 apiClient.interceptors.request.use((config) => {
-  const token = localStorage.getItem('accessToken');
-  if (token && config.headers) {
+  const token = getAccessToken();
+
+  if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+
   return config;
 });
 
 // ============================================
-// GESTION DU 401 → REFRESH AUTOMATIQUE
+// DÉCONNEXION
 // ============================================
-let isRefreshing = false;
-let pendingQueue: Array<(token: string) => void> = [];
 
-/**
- * Sauvegarde la route actuelle AVANT de rediriger vers /login.
- * Permet de restaurer la navigation après reconnexion.
- */
-const saveCurrentRoute = () => {
+const saveCurrentRoute = (): void => {
   const path = window.location.pathname + window.location.search;
+
   if (
     path &&
     path !== '/login' &&
@@ -73,111 +113,154 @@ const saveCurrentRoute = () => {
   }
 };
 
-/**
- * Vide les tokens et redirige vers /login.
- * La route actuelle est sauvegardée pour restauration.
- */
-const forceLogout = () => {
-  localStorage.removeItem('accessToken');
-  localStorage.removeItem('refreshToken');
+let logoutInProgress = false;
+
+const forceLogout = (): void => {
+  if (logoutInProgress) return;
+
+  logoutInProgress = true;
+
+  clearTokens();
+
+  stopProactiveRefresh();
+
   saveCurrentRoute();
-  window.location.href = '/login';
+
+  if (window.location.pathname !== '/login') {
+    window.location.href = '/login';
+  }
 };
 
-apiClient.interceptors.response.use(
-  (res) => res,
-  async (error) => {
-    const original = error.config;
-    if (error.response?.status === 401 && !original._retry) {
-      original._retry = true;
-      const refreshToken = localStorage.getItem('refreshToken');
-      if (!refreshToken) {
-        // Pas de refresh token → on force le logout mais on sauvegarde la route
-        forceLogout();
-        return Promise.reject(error);
-      }
+// ============================================
+// REFRESH TOKEN CENTRALISÉ
+// ============================================
 
-      if (isRefreshing) {
-        return new Promise((resolve) => {
-          pendingQueue.push((token) => {
-            original.headers.Authorization = `Bearer ${token}`;
-            resolve(apiClient(original));
-          });
-        });
-      }
+let refreshPromise: Promise<string> | null = null;
 
-      isRefreshing = true;
-      try {
-        const { data } = await axios.post<ApiResponse<{ tokens: Tokens }>>(
-          `${API_BASE_URL}/auth/refresh`,
-          { refreshToken }
-        );
-        const newTokens = data.data!.tokens;
-        localStorage.setItem('accessToken', newTokens.accessToken);
-        localStorage.setItem('refreshToken', newTokens.refreshToken);
+const requestNewAccessToken = async (): Promise<string> => {
+  const refreshToken = getRefreshToken();
 
-        pendingQueue.forEach((cb) => cb(newTokens.accessToken));
-        pendingQueue = [];
+  if (!refreshToken) {
+    throw new Error('Refresh token absent');
+  }
 
-        original.headers.Authorization = `Bearer ${newTokens.accessToken}`;
-        return apiClient(original);
-      } catch (e) {
-        forceLogout();
-        return Promise.reject(e);
-      } finally {
-        isRefreshing = false;
-      }
+  const { data } = await axios.post<
+    ApiResponse<RefreshResponse>
+  >(
+    `${API_BASE_URL}/auth/refresh`,
+    { refreshToken },
+    {
+      withCredentials: true,
+      timeout: 20000,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
     }
-    return Promise.reject(error);
+  );
+
+  const tokens = data.data?.tokens;
+
+  if (!tokens?.accessToken || !tokens?.refreshToken) {
+    throw new Error('Réponse de refresh invalide');
+  }
+
+  saveTokens(tokens);
+
+  return tokens.accessToken;
+};
+
+const refreshAccessToken = async (): Promise<string> => {
+  if (!refreshPromise) {
+    refreshPromise = requestNewAccessToken().finally(() => {
+      refreshPromise = null;
+    });
+  }
+
+  return refreshPromise;
+};
+
+// ============================================
+// INTERCEPTOR RESPONSE : GESTION DU 401
+// ============================================
+
+apiClient.interceptors.response.use(
+  (response) => response,
+
+  async (error: AxiosError) => {
+    const originalRequest = error.config as RetryConfig | undefined;
+
+    if (
+      error.response?.status !== 401 ||
+      !originalRequest ||
+      originalRequest._retry
+    ) {
+      return Promise.reject(error);
+    }
+
+    // Ne jamais tenter de refresh sur les routes d'authentification.
+    const requestUrl = originalRequest.url || '';
+
+    if (
+      requestUrl.includes('/auth/login') ||
+      requestUrl.includes('/auth/register') ||
+      requestUrl.includes('/auth/refresh') ||
+      requestUrl.includes('/auth/verify-otp')
+    ) {
+      return Promise.reject(error);
+    }
+
+    originalRequest._retry = true;
+
+    try {
+      const newAccessToken = await refreshAccessToken();
+
+      originalRequest.headers.Authorization =
+        `Bearer ${newAccessToken}`;
+
+      return apiClient(originalRequest);
+    } catch (refreshError) {
+      forceLogout();
+
+      return Promise.reject(refreshError);
+    }
   }
 );
 
 // ============================================
-// 🆕 REFRESH PROACTIF
+// REFRESH PROACTIF
 // ============================================
 
-let proactiveRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let proactiveRefreshTimer: ReturnType<typeof setInterval> | null =
+  null;
 
-/**
- * Rafraîchit le token d'accès en arrière-plan.
- * Appelé par AuthContext après login.
- */
 export const refreshTokenNow = async (): Promise<boolean> => {
-  const refreshToken = localStorage.getItem('refreshToken');
-  if (!refreshToken) return false;
+  if (!getRefreshToken()) {
+    return false;
+  }
 
   try {
-    const { data } = await axios.post<ApiResponse<{ tokens: Tokens }>>(
-      `${API_BASE_URL}/auth/refresh`,
-      { refreshToken }
-    );
-    const newTokens = data.data!.tokens;
-    localStorage.setItem('accessToken', newTokens.accessToken);
-    localStorage.setItem('refreshToken', newTokens.refreshToken);
+    await refreshAccessToken();
     return true;
   } catch {
     return false;
   }
 };
 
-/**
- * Démarre le refresh proactif (toutes les 8 min).
- * Idempotent : ne fait rien si déjà démarré.
- */
-export const startProactiveRefresh = () => {
+export const startProactiveRefresh = (): void => {
   if (proactiveRefreshTimer) return;
 
   proactiveRefreshTimer = setInterval(async () => {
-    const rt = localStorage.getItem('refreshToken');
-    if (!rt) return;
+    if (!getRefreshToken()) {
+      stopProactiveRefresh();
+      return;
+    }
+
     await refreshTokenNow();
   }, PROACTIVE_REFRESH_INTERVAL_MS);
 };
 
-/**
- * Arrête le refresh proactif.
- */
-export const stopProactiveRefresh = () => {
+export const stopProactiveRefresh = (): void => {
   if (proactiveRefreshTimer) {
     clearInterval(proactiveRefreshTimer);
     proactiveRefreshTimer = null;
@@ -185,40 +268,35 @@ export const stopProactiveRefresh = () => {
 };
 
 // ============================================
-// SERVICE AUTH — 1 fonction = 1 route backend
+// SERVICE AUTH
 // ============================================
+
 export const authApi = {
-  /** POST /auth/register */
   register: (payload: RegisterPayload) =>
     apiClient
       .post<ApiResponse<AuthResponse>>('/auth/register', payload)
       .then((r) => r.data),
 
-  /** POST /auth/login */
   login: (payload: LoginPayload) =>
     apiClient
       .post<ApiResponse<AuthResponse>>('/auth/login', payload)
       .then((r) => r.data),
 
-  /** POST /auth/verify-otp */
   verifyOtp: (payload: VerifyOtpPayload) =>
     apiClient
       .post<ApiResponse<AuthResponse>>('/auth/verify-otp', payload)
       .then((r) => r.data),
 
-  /** POST /auth/resend-otp */
   resendOtp: (payload: ResendOtpPayload) =>
     apiClient
       .post<ApiResponse<null>>('/auth/resend-otp', payload)
       .then((r) => r.data),
 
-  /** POST /auth/refresh */
   refresh: (payload: RefreshTokenPayload) =>
     apiClient
-      .post<ApiResponse<{ tokens: Tokens }>>('/auth/refresh', payload)
+      .post<ApiResponse<RefreshResponse>>('/auth/refresh', payload)
       .then((r) => r.data),
 
-  /** POST /auth/forgot-password */
   forgotPassword: (payload: ForgotPasswordPayload) =>
     apiClient
       .post<ApiResponse<ForgotPasswordResponse>>(
@@ -227,7 +305,6 @@ export const authApi = {
       )
       .then((r) => r.data),
 
-  /** POST /auth/verify-reset-otp */
   verifyResetOtp: (payload: VerifyResetOtpPayload) =>
     apiClient
       .post<ApiResponse<VerifyResetOtpResponse>>(
@@ -236,29 +313,34 @@ export const authApi = {
       )
       .then((r) => r.data),
 
-  /** POST /auth/reset-password */
   resetPassword: (payload: ResetPasswordPayload) =>
     apiClient
       .post<ApiResponse<null>>('/auth/reset-password', payload)
       .then((r) => r.data),
 
-  /** POST /auth/logout */
-  logout: () =>
-    apiClient.post<ApiResponse<null>>('/auth/logout').then((r) => r.data),
+  logout: async () => {
+    try {
+      return await apiClient
+        .post<ApiResponse<null>>('/auth/logout')
+        .then((r) => r.data);
+    } finally {
+      clearTokens();
+      stopProactiveRefresh();
+    }
+  },
 
-  /** GET /auth/me */
   me: () =>
     apiClient
-      .get<ApiResponse<User | { user: User; etablissement: any }>>('/auth/me')
+      .get<ApiResponse<User | { user: User; etablissement: any }>>(
+        '/auth/me'
+      )
       .then((r) => r.data),
 
-  /** PUT /auth/me */
   updateProfile: (payload: UpdateProfilePayload) =>
     apiClient
       .put<ApiResponse<User>>('/auth/me', payload)
       .then((r) => r.data),
 
-  /** POST /auth/change-password */
   changePassword: (payload: ChangePasswordPayload) =>
     apiClient
       .post<ApiResponse<null>>('/auth/change-password', payload)

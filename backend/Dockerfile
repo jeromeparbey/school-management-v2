@@ -4,12 +4,12 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
-# DATABASE_URL factice : prisma generate lit le schéma mais ne se connecte pas
 ARG DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder"
 ENV DATABASE_URL=${DATABASE_URL}
 
 COPY package*.json ./
 COPY prisma ./prisma/
+COPY prisma.config.ts ./
 RUN npm ci
 
 COPY . .
@@ -28,6 +28,7 @@ ENV DATABASE_URL=${DATABASE_URL}
 
 COPY package*.json ./
 COPY prisma ./prisma/
+COPY prisma.config.ts ./
 RUN npm ci --omit=dev && npx prisma generate
 
 COPY --from=builder /app/dist ./dist
