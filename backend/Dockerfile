@@ -4,6 +4,10 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
+# DATABASE_URL factice : prisma generate lit le schéma mais ne se connecte pas
+ARG DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder"
+ENV DATABASE_URL=${DATABASE_URL}
+
 COPY package*.json ./
 COPY prisma ./prisma/
 RUN npm ci
@@ -19,16 +23,17 @@ FROM node:20-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
+ARG DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder"
+ENV DATABASE_URL=${DATABASE_URL}
+
 COPY package*.json ./
 COPY prisma ./prisma/
 RUN npm ci --omit=dev && npx prisma generate
 
 COPY --from=builder /app/dist ./dist
 
-# Dossiers uploads/bulletins/recus (créés par server.ts mais on s'assure)
 RUN mkdir -p /app/uploads /app/bulletins /app/recus
 
 EXPOSE 5001
 
-# Le serveur écoute sur PORT (5001 par défaut via env)
 CMD ["node", "dist/server.js"]
